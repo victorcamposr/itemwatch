@@ -28,8 +28,8 @@ func ParseLang(s string) Lang {
 
 type catalog struct {
 	unhashed, staff, burst, spike, dupe, probe, repeat, ledger string
-	probes                                     map[string]string
-	labels                                     map[string]string
+	probes                                                     map[string]string
+	labels                                                     map[string]string
 }
 
 var catalogs = map[Lang]catalog{
