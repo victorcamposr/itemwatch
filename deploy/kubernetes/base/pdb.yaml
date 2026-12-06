@@ -1,0 +1,11 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: itemwatch
+spec:
+  # A node drain takes one replica at a time; the others keep serving and one of them
+  # takes over the ledger if the leader goes.
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: itemwatch

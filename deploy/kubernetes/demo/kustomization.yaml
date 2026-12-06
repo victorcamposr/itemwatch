@@ -1,0 +1,30 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Local demo on kind: the production base plus a ledger simulator, demo credentials and
+# short detection delays. Apply deps/ first; scripts/k8s-smoke.sh does both.
+namespace: itemwatch
+resources:
+  - ../base
+  - ledgersim.yaml
+
+images:
+  - name: itemwatch
+    newName: itemwatch
+    newTag: k8s
+
+secretGenerator:
+  - name: itemwatch
+    literals:
+      - ITEMWATCH_GAME_DSN=root:itemwatch@tcp(db:3306)/game
+      - ITEMWATCH_STATE_DSN=root:itemwatch@tcp(db:3306)/itemwatch
+      - ITEMWATCH_REDIS_URL=redis://redis:6379/0
+      - ITEMWATCH_API_TOKEN=demo-token
+
+configMapGenerator:
+  - name: itemwatch
+    behavior: merge
+    literals:
+      - ITEMWATCH_DUPE_SCAN_INTERVAL=20s
+      - ITEMWATCH_DUPE_CONFIRM_AFTER=40s
+      - ITEMWATCH_SPIKE_WARMUP=10

@@ -1,0 +1,34 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledgersim
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ledgersim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ledgersim
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: ledgersim
+          image: itemwatch
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/ledgersim", "-dsn", "root:itemwatch@tcp(db:3306)/game", "-anomaly-every", "20s"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

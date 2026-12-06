@@ -217,6 +217,30 @@ curl -s -H "Authorization: Bearer demo-token" localhost:8080/v1/alerts | jq
 
 Export `DISCORD_WEBHOOK_URL` before `docker compose up` to receive the alerts on a Discord channel too.
 
+### Kubernetes
+
+[`deploy/kubernetes/base`](deploy/kubernetes/base) is the production shape, applied with `kubectl apply -k` from an
+overlay that sets the image, the namespace and a Secret named `itemwatch` with the DSNs, the Redis URL and the API
+token:
+
+- three replicas: every one serves the API and delivers notifications, the one holding the database lock reads the
+  ledger, so the Deployment needs no leader-election sidecar or extra RBAC;
+- rolling updates with `maxUnavailable: 0` and a PodDisruptionBudget of one, so a rollout or a node drain never leaves
+  the API without a ready replica;
+- a startup probe and a liveness probe on `/healthz`, and a readiness probe on `/readyz`, which fails when a database
+  or Redis stops answering, taking that replica out of the Service;
+- non-root, read-only root filesystem, no capabilities, no service account token, Prometheus scrape annotations.
+
+[`scripts/k8s-smoke.sh`](scripts/k8s-smoke.sh) deploys the [`demo`](deploy/kubernetes/demo) overlay (the base plus
+throwaway MariaDB, Redis and `ledgersim`) on a local [kind](https://kind.sigs.k8s.io) cluster and checks the running
+pods: exactly one leader, alerts reaching the API through the Service, the lock moving to another replica when the
+leader is deleted and when it is killed without notice, and a single leader after a rolling restart. CI runs it on every
+push.
+
+```sh
+./scripts/k8s-smoke.sh          # needs docker, kind and kubectl; KEEP=1 keeps the namespace for a look around
+```
+
 ### Configuration
 
 Everything is set through environment variables; see [`.env.example`](.env.example) and

@@ -1,0 +1,92 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: itemwatch
+  labels:
+    app.kubernetes.io/name: itemwatch
+spec:
+  # Every replica serves the API and delivers notifications; only the one holding the
+  # database lock reads the ledger. Three replicas survive a node or a rollout.
+  replicas: 3
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: itemwatch
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: itemwatch
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      # SIGTERM cancels the run context: the leader releases the lock and in-flight
+      # deliveries stay pending in the stream for another replica to claim.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: itemwatch
+      containers:
+        - name: itemwatch
+          image: itemwatch
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: itemwatch
+            # ITEMWATCH_GAME_DSN, ITEMWATCH_STATE_DSN, ITEMWATCH_REDIS_URL, ITEMWATCH_API_TOKEN
+            # and, optionally, ITEMWATCH_DISCORD_WEBHOOK_URL.
+            - secretRef:
+                name: itemwatch
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          # Ready only when both databases and Redis answer, so a replica that lost its
+          # dependencies leaves the Service instead of returning errors.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

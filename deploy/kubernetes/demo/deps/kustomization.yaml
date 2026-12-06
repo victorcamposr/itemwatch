@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Throwaway dependencies for the local demo: MariaDB with the minimal game schema and
+# Redis, both without persistent volumes. In production these are managed services.
+namespace: itemwatch
+resources:
+  - namespace.yaml
+  - mariadb.yaml
+  - redis.yaml

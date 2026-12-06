@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Production-shaped base: the itemwatch Deployment, its Service, a disruption budget
+# and the non-secret settings. It expects a Secret named "itemwatch" in the same
+# namespace and reachable MariaDB and Redis; an overlay sets the image and the namespace.
+resources:
+  - configmap.yaml
+  - deployment.yaml
+  - service.yaml
+  - pdb.yaml

@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: itemwatch
+  labels:
+    app.kubernetes.io/name: itemwatch
+spec:
+  selector:
+    app.kubernetes.io/name: itemwatch
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
