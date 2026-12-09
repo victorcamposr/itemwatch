@@ -112,14 +112,23 @@ func (d *KafkaDispatcher) process(ctx context.Context, cl *kgo.Client, r *kgo.Re
 	}
 }
 
+// commit commits the record's offset, retrying until it lands or ctx ends.
+// Giving up while the partition is still ours would lose records: the client
+// has already fetched past this one, and the next successful commit would
+// skip it. When ctx ends (revoke, lost partition, shutdown) the record stays
+// uncommitted, the new owner fetches it again, and the idempotency key keeps
+// it from being announced twice.
 func (d *KafkaDispatcher) commit(ctx context.Context, cl *kgo.Client, r *kgo.Record) bool {
-	if err := cl.CommitRecords(ctx, r); err != nil {
-		// Lost the partition or the broker: the record comes back and the
-		// idempotency key keeps it from being announced twice.
-		d.log.Warn("commit offset", "partition", r.Partition, "offset", r.Offset, "err", err)
-		return false
+	for attempt := int64(1); ; attempt++ {
+		err := cl.CommitRecords(ctx, r)
+		if err == nil {
+			return true
+		}
+		d.log.Warn("commit offset", "partition", r.Partition, "offset", r.Offset, "attempt", attempt, "err", err)
+		if sleep(ctx, d.Backoff(attempt)); ctx.Err() != nil {
+			return false
+		}
 	}
-	return true
 }
 
 // deadLetter copies the record to the dead-letter topic, retrying until it is
