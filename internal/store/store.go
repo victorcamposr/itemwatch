@@ -1,5 +1,6 @@
 // Package store owns itemwatch's own schema: alerts, the ledger checkpoint
-// and the leader lock. It never touches the game tables.
+// and the leader lock. It never touches the game tables. The schema lives in
+// MariaDB or PostgreSQL; see Dialect.
 package store
 
 import (
@@ -14,7 +15,7 @@ import (
 	"time"
 )
 
-//go:embed migrations/*.sql
+//go:embed migrations
 var migrations embed.FS
 
 // ErrNotFound is returned when an alert does not exist.
@@ -25,24 +26,55 @@ var ErrConflict = errors.New("conflict")
 
 // Store wraps the state database.
 type Store struct {
-	db *sql.DB
+	db      *sql.DB
+	dialect Dialect
+	q       queries
 }
 
-// New returns a Store. Call Migrate before using it.
-func New(db *sql.DB) *Store { return &Store{db: db} }
+// New returns a Store for a database opened with d.Driver(). Call Migrate
+// before using it.
+func New(db *sql.DB, d Dialect) *Store { return &Store{db: db, dialect: d, q: d.queries()} }
+
+// bind adapts a query written with ? placeholders to the dialect.
+func (s *Store) bind(q string) string { return s.dialect.bind(q) }
 
 // Ping checks the connection.
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 
 // Migrate applies the embedded migrations that have not run yet.
 func (s *Store) Migrate(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
-		version VARCHAR(64) NOT NULL PRIMARY KEY,
-		applied_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`); err != nil {
+	if s.dialect != Postgres {
+		return s.migrate(ctx, s.db)
+	}
+	// PostgreSQL runs DDL inside transactions, so the whole migration is all
+	// or nothing. The advisory lock makes replicas that boot together wait
+	// for each other instead of racing on the same CREATE TABLE.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", lockKey("itemwatch:migrate")); err != nil {
+		return fmt.Errorf("migration lock: %w", err)
+	}
+	if err := s.migrate(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// execer is what *sql.DB and *sql.Tx have in common.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func (s *Store) migrate(ctx context.Context, db execer) error {
+	if _, err := db.ExecContext(ctx, s.q.migrationsTable); err != nil {
 		return fmt.Errorf("create schema_migrations: %w", err)
 	}
-	entries, err := migrations.ReadDir("migrations")
+	dir := "migrations/" + s.dialect.String()
+	entries, err := migrations.ReadDir(dir)
 	if err != nil {
 		return err
 	}
@@ -53,13 +85,13 @@ func (s *Store) Migrate(ctx context.Context) error {
 	sort.Strings(names)
 	for _, name := range names {
 		var applied int
-		if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE version = ?", name).Scan(&applied); err != nil {
+		if err := db.QueryRowContext(ctx, s.bind("SELECT COUNT(*) FROM schema_migrations WHERE version = ?"), name).Scan(&applied); err != nil {
 			return err
 		}
 		if applied > 0 {
 			continue
 		}
-		body, err := migrations.ReadFile("migrations/" + name)
+		body, err := migrations.ReadFile(dir + "/" + name)
 		if err != nil {
 			return err
 		}
@@ -69,11 +101,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 			if stmt = strings.TrimSpace(stmt); stmt == "" {
 				continue
 			}
-			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			if _, err := db.ExecContext(ctx, stmt); err != nil {
 				return fmt.Errorf("migration %s: %w", name, err)
 			}
 		}
-		if _, err := s.db.ExecContext(ctx, "INSERT INTO schema_migrations (version) VALUES (?)", name); err != nil {
+		if _, err := db.ExecContext(ctx, s.bind("INSERT INTO schema_migrations (version) VALUES (?)"), name); err != nil {
 			return err
 		}
 	}
@@ -93,13 +125,14 @@ type Checkpoint struct {
 // LoadCheckpoint returns the named checkpoint, or ok=false if none exists.
 func (s *Store) LoadCheckpoint(ctx context.Context, name string) (cp Checkpoint, ok bool, err error) {
 	var raw string
-	err = s.db.QueryRowContext(ctx, "SELECT cursor_id, rule_state, updated_at FROM checkpoints WHERE name = ?", name).Scan(&cp.Cursor, &raw, &cp.UpdatedAt)
+	err = s.db.QueryRowContext(ctx, s.bind("SELECT cursor_id, rule_state, updated_at FROM checkpoints WHERE name = ?"), name).Scan(&cp.Cursor, &raw, &cp.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return cp, false, nil
 	}
 	if err != nil {
 		return cp, false, fmt.Errorf("load checkpoint: %w", err)
 	}
+	cp.UpdatedAt = cp.UpdatedAt.UTC()
 	if err := json.Unmarshal([]byte(raw), &cp.RuleState); err != nil {
 		return cp, false, fmt.Errorf("decode rule state: %w", err)
 	}
@@ -122,21 +155,6 @@ type NewAlert struct {
 	Quiet      bool // store it as already published, so the queue never carries it
 }
 
-// upsertAlert folds a finding into its incident. A resolved incident that
-// happens again is reopened, gets a new generation and is published again.
-// MariaDB evaluates these assignments left to right, so status goes last:
-// the expressions before it still see the old status.
-const upsertAlert = `INSERT INTO alerts
-	(dedup_key, rule, severity, title, details, player_id, player_name, item_hash, origin, occurrences, first_seen, last_seen)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON DUPLICATE KEY UPDATE
-	occurrences  = occurrences + VALUES(occurrences),
-	last_seen    = GREATEST(last_seen, VALUES(last_seen)),
-	severity     = GREATEST(severity, VALUES(severity)),
-	generation   = generation + IF(status = 'resolved', 1, 0),
-	published_at = IF(status = 'resolved', NULL, published_at),
-	status       = 'open'`
-
 // Commit stores alerts and, when cp is not nil, the named checkpoint, all in
 // one transaction.
 func (s *Store) Commit(ctx context.Context, name string, cp *Checkpoint, alerts []NewAlert) error {
@@ -147,7 +165,8 @@ func (s *Store) Commit(ctx context.Context, name string, cp *Checkpoint, alerts 
 	defer tx.Rollback()
 
 	if len(alerts) > 0 {
-		stmt, err := tx.PrepareContext(ctx, upsertAlert)
+		// The upsert folds a finding into its incident; see queries.upsertAlert.
+		stmt, err := tx.PrepareContext(ctx, s.bind(s.q.upsertAlert))
 		if err != nil {
 			return fmt.Errorf("prepare upsert: %w", err)
 		}
@@ -162,7 +181,7 @@ func (s *Store) Commit(ctx context.Context, name string, cp *Checkpoint, alerts 
 				return fmt.Errorf("upsert alert: %w", err)
 			}
 			if a.Quiet {
-				if _, err := tx.ExecContext(ctx, "UPDATE alerts SET published_at = ? WHERE dedup_key = ?", time.Now().UTC(), a.DedupKey); err != nil {
+				if _, err := tx.ExecContext(ctx, s.bind("UPDATE alerts SET published_at = ? WHERE dedup_key = ?"), time.Now().UTC(), a.DedupKey); err != nil {
 					return fmt.Errorf("mark quiet alert: %w", err)
 				}
 			}
@@ -174,9 +193,7 @@ func (s *Store) Commit(ctx context.Context, name string, cp *Checkpoint, alerts 
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO checkpoints (name, cursor_id, rule_state, updated_at)
-			VALUES (?, ?, ?, ?)
-			ON DUPLICATE KEY UPDATE cursor_id = VALUES(cursor_id), rule_state = VALUES(rule_state), updated_at = VALUES(updated_at)`,
+		if _, err := tx.ExecContext(ctx, s.bind(s.q.upsertCheckpoint),
 			name, cp.Cursor, string(state), time.Now().UTC()); err != nil {
 			return fmt.Errorf("save checkpoint: %w", err)
 		}
@@ -223,17 +240,20 @@ func scanAlert(row scanner) (Alert, error) {
 		return a, err
 	}
 	a.Details = json.RawMessage(details)
+	a.FirstSeen, a.LastSeen = a.FirstSeen.UTC(), a.LastSeen.UTC()
 	if resolved.Valid {
-		a.ResolvedAt = &resolved.Time
+		t := resolved.Time.UTC()
+		a.ResolvedAt = &t
 	}
 	if published.Valid {
-		a.PublishedAt = &published.Time
+		t := published.Time.UTC()
+		a.PublishedAt = &t
 	}
 	return a, nil
 }
 
 func (s *Store) queryAlerts(ctx context.Context, q string, args ...any) ([]Alert, error) {
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.db.QueryContext(ctx, s.bind(q), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -257,7 +277,7 @@ func (s *Store) Unpublished(ctx context.Context, limit int) ([]Alert, error) {
 // MarkPublished records that a generation of an alert reached the queue. A
 // reopen in the meantime bumped the generation, so it is not marked.
 func (s *Store) MarkPublished(ctx context.Context, id int64, generation int) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE alerts SET published_at = ? WHERE id = ? AND generation = ?", time.Now().UTC(), id, generation)
+	_, err := s.db.ExecContext(ctx, s.bind("UPDATE alerts SET published_at = ? WHERE id = ? AND generation = ?"), time.Now().UTC(), id, generation)
 	return err
 }
 
@@ -304,7 +324,7 @@ func (s *Store) ListAlerts(ctx context.Context, f Filter) ([]Alert, error) {
 
 // GetAlert returns one alert.
 func (s *Store) GetAlert(ctx context.Context, id int64) (Alert, error) {
-	a, err := scanAlert(s.db.QueryRowContext(ctx, "SELECT "+alertColumns+" FROM alerts WHERE id = ?", id))
+	a, err := scanAlert(s.db.QueryRowContext(ctx, s.bind("SELECT "+alertColumns+" FROM alerts WHERE id = ?"), id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -313,8 +333,8 @@ func (s *Store) GetAlert(ctx context.Context, id int64) (Alert, error) {
 
 // Resolve closes an open alert.
 func (s *Store) Resolve(ctx context.Context, id int64, by, note string) (Alert, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE alerts SET status = 'resolved', resolved_at = ?, resolved_by = ?, resolution_note = ?
-		WHERE id = ? AND status = 'open'`, time.Now().UTC(), truncate(by, 64), truncate(note, 500), id)
+	res, err := s.db.ExecContext(ctx, s.bind(`UPDATE alerts SET status = 'resolved', resolved_at = ?, resolved_by = ?, resolution_note = ?
+		WHERE id = ? AND status = 'open'`), time.Now().UTC(), truncate(by, 64), truncate(note, 500), id)
 	if err != nil {
 		return Alert{}, err
 	}
@@ -324,8 +344,8 @@ func (s *Store) Resolve(ctx context.Context, id int64, by, note string) (Alert, 
 // ResolveByKey closes the open incident with this dedup key, if there is one.
 // It reports whether anything changed, so it is safe to call blindly.
 func (s *Store) ResolveByKey(ctx context.Context, key, by, note string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE alerts SET status = 'resolved', resolved_at = ?, resolved_by = ?, resolution_note = ?
-		WHERE dedup_key = ? AND status = 'open'`, time.Now().UTC(), truncate(by, 64), truncate(note, 500), key)
+	res, err := s.db.ExecContext(ctx, s.bind(`UPDATE alerts SET status = 'resolved', resolved_at = ?, resolved_by = ?, resolution_note = ?
+		WHERE dedup_key = ? AND status = 'open'`), time.Now().UTC(), truncate(by, 64), truncate(note, 500), key)
 	if err != nil {
 		return false, err
 	}
@@ -335,7 +355,7 @@ func (s *Store) ResolveByKey(ctx context.Context, key, by, note string) (bool, e
 
 // Reopen puts a resolved alert back in the open list, without notifying again.
 func (s *Store) Reopen(ctx context.Context, id int64) (Alert, error) {
-	res, err := s.db.ExecContext(ctx, "UPDATE alerts SET status = 'open' WHERE id = ? AND status = 'resolved'", id)
+	res, err := s.db.ExecContext(ctx, s.bind("UPDATE alerts SET status = 'open' WHERE id = ? AND status = 'resolved'"), id)
 	if err != nil {
 		return Alert{}, err
 	}
@@ -359,15 +379,14 @@ func (s *Store) afterTransition(ctx context.Context, id int64, res sql.Result) (
 
 // Heartbeat writes one row, to prove the database accepts writes.
 func (s *Store) Heartbeat(ctx context.Context, name string) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO probe_heartbeat (name, beat_at) VALUES (?, ?)
-		ON DUPLICATE KEY UPDATE beat_at = VALUES(beat_at), beats = beats + 1`, name, time.Now().UTC())
+	_, err := s.db.ExecContext(ctx, s.bind(s.q.heartbeat), name, time.Now().UTC())
 	return err
 }
 
 // Cursor returns the saved ledger position, or 0 if there is no checkpoint yet.
 func (s *Store) Cursor(ctx context.Context, name string) (uint64, error) {
 	var cursor uint64
-	err := s.db.QueryRowContext(ctx, "SELECT cursor_id FROM checkpoints WHERE name = ?", name).Scan(&cursor)
+	err := s.db.QueryRowContext(ctx, s.bind("SELECT cursor_id FROM checkpoints WHERE name = ?"), name).Scan(&cursor)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -403,8 +422,9 @@ func (s *Store) Stats(ctx context.Context, checkpoint string, severityName func(
 		return st, err
 	}
 	var at time.Time
-	err = s.db.QueryRowContext(ctx, "SELECT cursor_id, updated_at FROM checkpoints WHERE name = ?", checkpoint).Scan(&st.Cursor, &at)
+	err = s.db.QueryRowContext(ctx, s.bind("SELECT cursor_id, updated_at FROM checkpoints WHERE name = ?"), checkpoint).Scan(&st.Cursor, &at)
 	if err == nil {
+		at = at.UTC()
 		st.CursorTime = &at
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return st, err

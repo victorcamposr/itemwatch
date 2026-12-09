@@ -65,7 +65,7 @@ The interesting part is not the detection; it is making sure each incident is re
 at the worst possible moment.
 
 - **Detection is exactly-once.** The watcher reads the ledger by id from a cursor. The alerts produced by a batch, the
-  new cursor *and the serialized state of every rule* are committed in one MariaDB transaction. After a crash the service
+  new cursor *and the serialized state of every rule* are committed in one database transaction. After a crash the service
   resumes from the checkpoint with the rules exactly as they were, so it neither skips rows nor counts them twice. If a
   commit fails, the in-memory rule state is rewound to the checkpoint before retrying.
 - **Incidents are deduplicated in the database.** Each finding carries a dedup key (rule + what makes it the same
@@ -81,8 +81,8 @@ at the worst possible moment.
   claimed again with `XCLAIM` once it has been idle for an exponential backoff (15 s, doubling up to 15 min). After eight
   deliveries, or on a permanent error such as a revoked webhook (HTTP 4xx other than 429), the message moves to a
   dead-letter stream.
-- **One leader, any number of replicas.** Only the replica holding a MariaDB named lock (`GET_LOCK`) reads the ledger and
-  writes the checkpoint. The lock lives with the connection, so if the leader dies a standby takes over within seconds.
+- **One leader, any number of replicas.** Only the replica holding a MariaDB named lock (`GET_LOCK`), or a PostgreSQL
+  advisory lock, reads the ledger and writes the checkpoint. The lock lives with the connection, so if the leader dies a standby takes over within seconds.
   Dispatchers and the API run on every replica.
 
 ### Design choices
@@ -99,6 +99,22 @@ at the worst possible moment.
   The price is the dual write described above.
 - **Text rendered once.** Alert titles are rendered when the alert is stored (English or Brazilian Portuguese), so the
   API, Discord and the admin panel show the same words.
+
+### PostgreSQL as the state database
+
+itemwatch's own schema (alerts, checkpoint, rule state, heartbeat, leader lock) can live in PostgreSQL instead of
+MariaDB. Set `ITEMWATCH_STATE_DSN` to a `postgres://` URL; any other value is read as a MariaDB DSN, so existing
+deployments are unchanged. The ledger and item tables are still read from the game's MariaDB.
+
+- **Same guarantees, same code.** The queries are shared; only the upserts differ (`ON CONFLICT ... DO UPDATE` instead
+  of `ON DUPLICATE KEY UPDATE`), and alerts, cursor and rule state still go in one transaction.
+- **Leader lock.** `pg_try_advisory_lock` on a session, the counterpart of `GET_LOCK`: it is released when the session
+  ends, so a standby takes over if the leader dies. The leader checks `pg_locks` every few seconds that its session
+  still holds it.
+- **Migrations.** PostgreSQL has its own files in [`internal/store/migrations/postgres`](internal/store/migrations/postgres).
+  Its DDL is transactional, so all pending migrations apply in one transaction, behind `pg_advisory_xact_lock`:
+  replicas that boot together wait for each other instead of racing on the same `CREATE TABLE`.
+- **Driver.** [pgx](https://github.com/jackc/pgx) through `database/sql`, so the store keeps one code path for both.
 
 ## Health checks
 
@@ -249,7 +265,7 @@ Everything is set through environment variables; see [`.env.example`](.env.examp
 | Variable | Default | |
 |---|---|---|
 | `ITEMWATCH_GAME_DSN` | | game database, read only |
-| `ITEMWATCH_STATE_DSN` | | itemwatch's own schema; tables are created on boot |
+| `ITEMWATCH_STATE_DSN` | | itemwatch's own schema; tables are created on boot. MariaDB DSN, or a `postgres://` URL |
 | `ITEMWATCH_REDIS_URL` | `redis://localhost:6379/0` | |
 | `ITEMWATCH_API_TOKEN` | | bearer token for `/v1` |
 | `ITEMWATCH_DISCORD_WEBHOOK_URL` | | optional |
@@ -277,8 +293,11 @@ schema.
 
 ```sh
 go test ./...                                   # unit tests
-go test -tags integration ./internal/itest/     # real MariaDB and Redis through testcontainers (needs Docker)
+go test -tags integration ./internal/itest/     # real MariaDB, PostgreSQL and Redis through testcontainers (needs Docker)
 ```
+
+Every integration test that touches the state database runs twice, with it in MariaDB and in PostgreSQL.
+`ITEMWATCH_ITEST_STATE=mariadb` or `=postgres` runs only one of them, as CI does in separate steps.
 
 The integration suite checks the guarantees above against real services: a restart resumes from the checkpoint without
 new alerts, a resolved duplicate that is still there reopens with a new generation, a delivery that fails twice is

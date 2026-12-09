@@ -16,6 +16,7 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/errgroup"
 
@@ -59,12 +60,13 @@ func main() {
 
 func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	started := time.Now().UTC()
-	gameDB, err := openDB(ctx, cfg.GameDSN, 4)
+	gameDB, err := openDB(ctx, "mysql", cfg.GameDSN, 4)
 	if err != nil {
 		return fmt.Errorf("game database: %w", err)
 	}
 	defer gameDB.Close()
-	stateDB, err := openDB(ctx, cfg.StateDSN, 8)
+	dialect := store.DialectOf(cfg.StateDSN)
+	stateDB, err := openDB(ctx, dialect.Driver(), cfg.StateDSN, 8)
 	if err != nil {
 		return fmt.Errorf("state database: %w", err)
 	}
@@ -77,7 +79,7 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	rdb := redis.NewClient(redisOpts)
 	defer rdb.Close()
 
-	st := store.New(stateDB)
+	st := store.New(stateDB, dialect)
 	if err := st.Migrate(ctx); err != nil {
 		return err
 	}
@@ -159,7 +161,7 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
-		log.Info("http listening", "addr", cfg.HTTPAddr, "version", version)
+		log.Info("http listening", "addr", cfg.HTTPAddr, "version", version, "state_db", dialect.String())
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			return err
 		}
@@ -213,8 +215,8 @@ func probeChecks(cfg config.Config, st *store.Store) []probe.Check {
 	return checks
 }
 
-func openDB(ctx context.Context, dsn string, maxOpen int) (*sql.DB, error) {
-	db, err := sql.Open("mysql", dsn)
+func openDB(ctx context.Context, driver, dsn string, maxOpen int) (*sql.DB, error) {
+	db, err := sql.Open(driver, dsn)
 	if err != nil {
 		return nil, err
 	}

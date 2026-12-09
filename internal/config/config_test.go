@@ -73,3 +73,20 @@ func TestBadProbeSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestPostgresStateDSN(t *testing.T) {
+	required(t)
+	dsn := "postgres://u:p@db:5432/itemwatch?sslmode=disable"
+	t.Setenv("ITEMWATCH_STATE_DSN", dsn)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.StateDSN != dsn {
+		t.Fatalf("postgres DSN changed: %s", c.StateDSN)
+	}
+	t.Setenv("ITEMWATCH_STATE_DSN", "postgres://u:p@db:notaport/itemwatch")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "ITEMWATCH_STATE_DSN") {
+		t.Fatalf("bad postgres URL accepted: %v", err)
+	}
+}

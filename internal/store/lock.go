@@ -11,8 +11,9 @@ import (
 // ErrLockLost means the session holding the leader lock went away.
 var ErrLockLost = errors.New("leader lock lost")
 
-// RunAsLeader runs fn while holding a MariaDB named lock, so only one replica
-// reads the ledger and writes the checkpoint. Other replicas wait and take
+// RunAsLeader runs fn while holding a lock tied to one database session (a
+// MariaDB named lock or a PostgreSQL advisory lock), so only one replica reads
+// the ledger and writes the checkpoint. Other replicas wait and take
 // over when the leader's connection drops. onLeader reports transitions.
 func (s *Store) RunAsLeader(ctx context.Context, name string, retry time.Duration, onLeader func(bool), fn func(context.Context) error) error {
 	for {
@@ -40,11 +41,12 @@ func (s *Store) leadOnce(ctx context.Context, name string, onLeader func(bool), 
 	}
 	defer conn.Close()
 
-	var got sql.NullInt64
-	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 0)", name).Scan(&got); err != nil {
+	key := s.dialect.lockArg(name)
+	var got sql.NullBool
+	if err := conn.QueryRowContext(ctx, s.bind(s.q.lock), key).Scan(&got); err != nil {
 		return fmt.Errorf("%w: %v", ErrLockLost, err)
 	}
-	if !got.Valid || got.Int64 != 1 {
+	if !got.Valid || !got.Bool {
 		return errNotAcquired
 	}
 	onLeader(true)
@@ -60,12 +62,12 @@ func (s *Store) leadOnce(ctx context.Context, name string, onLeader func(bool), 
 			case <-leadCtx.Done():
 				return
 			case <-t.C:
-				var mine sql.NullInt64
-				err := conn.QueryRowContext(leadCtx, "SELECT IS_USED_LOCK(?) = CONNECTION_ID()", name).Scan(&mine)
+				var mine sql.NullBool
+				err := conn.QueryRowContext(leadCtx, s.bind(s.q.lockHeld), key).Scan(&mine)
 				if leadCtx.Err() != nil {
 					return
 				}
-				if err != nil || !mine.Valid || mine.Int64 != 1 {
+				if err != nil || !mine.Valid || !mine.Bool {
 					cancel(ErrLockLost)
 					return
 				}
@@ -80,6 +82,6 @@ func (s *Store) leadOnce(ctx context.Context, name string, onLeader func(bool), 
 	// Release explicitly so a standby takes over at once on shutdown.
 	releaseCtx, done := context.WithTimeout(context.Background(), 2*time.Second)
 	defer done()
-	_, _ = conn.ExecContext(releaseCtx, "SELECT RELEASE_LOCK(?)", name)
+	_, _ = conn.ExecContext(releaseCtx, s.bind(s.q.unlock), key)
 	return err
 }

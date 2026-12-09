@@ -12,14 +12,18 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/victorcamposr/itemwatch/internal/detect"
 	"github.com/victorcamposr/itemwatch/internal/render"
+	"github.com/victorcamposr/itemwatch/internal/store"
 )
 
 // Config is the full service configuration.
 type Config struct {
-	GameDSN  string
+	GameDSN string
+	// StateDSN is a MariaDB DSN, or a postgres:// URL to keep itemwatch's own
+	// schema in PostgreSQL. The game database is always MariaDB.
 	StateDSN string
 	RedisURL string
 
@@ -179,7 +183,7 @@ func Load() (Config, error) {
 	}
 	if c.StateDSN == "" {
 		errs = append(errs, errors.New("ITEMWATCH_STATE_DSN is required"))
-	} else if c.StateDSN, err = normalizeDSN(c.StateDSN); err != nil {
+	} else if c.StateDSN, err = normalizeStateDSN(c.StateDSN); err != nil {
 		errs = append(errs, fmt.Errorf("ITEMWATCH_STATE_DSN: %w", err))
 	}
 	return c, errors.Join(errs...)
@@ -210,6 +214,18 @@ func (c Config) checkProbes() []error {
 		errs = append(errs, errors.New("ITEMWATCH_PROBE_LOGIN_PACKAGE_FILE: needs the http-login check configured"))
 	}
 	return errs
+}
+
+// normalizeStateDSN checks a PostgreSQL URL and normalizes a MariaDB DSN.
+// PostgreSQL needs no time zone setting: timestamptz stores the instant.
+func normalizeStateDSN(dsn string) (string, error) {
+	if store.DialectOf(dsn) != store.Postgres {
+		return normalizeDSN(dsn)
+	}
+	if _, err := pgx.ParseConfig(dsn); err != nil {
+		return "", err
+	}
+	return dsn, nil
 }
 
 // normalizeDSN forces UTC time parsing, which the store relies on.

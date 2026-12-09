@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS probe_heartbeat (
+  name    VARCHAR(32) NOT NULL PRIMARY KEY,
+  beat_at TIMESTAMPTZ NOT NULL,
+  beats   BIGINT      NOT NULL DEFAULT 1
+);
