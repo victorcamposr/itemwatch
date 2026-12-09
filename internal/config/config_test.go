@@ -90,3 +90,30 @@ func TestPostgresStateDSN(t *testing.T) {
 		t.Fatalf("bad postgres URL accepted: %v", err)
 	}
 }
+
+func TestKafkaIsOffByDefault(t *testing.T) {
+	required(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.KafkaBrokers) != 0 || c.Stream != "itemwatch:alerts" {
+		t.Fatalf("default queue changed: brokers %v, stream %s", c.KafkaBrokers, c.Stream)
+	}
+}
+
+func TestKafkaSettings(t *testing.T) {
+	required(t)
+	t.Setenv("ITEMWATCH_KAFKA_BROKERS", "kafka-1:9092, kafka-2:9092,")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.KafkaBrokers) != 2 || c.KafkaBrokers[1] != "kafka-2:9092" || c.KafkaTopic != "itemwatch.alerts" {
+		t.Fatalf("brokers %v, topic %s", c.KafkaBrokers, c.KafkaTopic)
+	}
+	t.Setenv("ITEMWATCH_KAFKA_TOPIC", "itemwatch:alerts")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "ITEMWATCH_KAFKA_TOPIC") {
+		t.Fatalf("bad topic accepted: %v", err)
+	}
+}

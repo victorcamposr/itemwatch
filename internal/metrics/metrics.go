@@ -2,6 +2,9 @@
 package metrics
 
 import (
+	"context"
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 )
@@ -63,4 +66,40 @@ func New() *Metrics {
 // Delivery implements dispatch.Recorder.
 func (m *Metrics) Delivery(channel, result string) {
 	m.Notifications.WithLabelValues(channel, result).Inc()
+}
+
+// QueueDepth exports the notification queue's depth, read from depth on each
+// scrape: what is left to deliver (Redis pending entries plus lag, or the
+// Kafka consumer group lag) and what was dead-lettered. A value the queue
+// could not report (-1) is left out of the scrape.
+func (m *Metrics) QueueDepth(depth func(ctx context.Context) (pending, dead int64)) {
+	m.Registry.MustRegister(queueCollector{depth})
+}
+
+var (
+	queuePendingDesc = prometheus.NewDesc("itemwatch_queue_pending_messages",
+		"Notifications not delivered yet: Redis pending entries plus lag, or the Kafka consumer group lag.", nil, nil)
+	queueDeadDesc = prometheus.NewDesc("itemwatch_queue_dead_letter_messages",
+		"Notifications in the dead-letter stream or topic.", nil, nil)
+)
+
+type queueCollector struct {
+	depth func(ctx context.Context) (pending, dead int64)
+}
+
+func (queueCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- queuePendingDesc
+	ch <- queueDeadDesc
+}
+
+func (c queueCollector) Collect(ch chan<- prometheus.Metric) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	pending, dead := c.depth(ctx)
+	if pending >= 0 {
+		ch <- prometheus.MustNewConstMetric(queuePendingDesc, prometheus.GaugeValue, float64(pending))
+	}
+	if dead >= 0 {
+		ch <- prometheus.MustNewConstMetric(queueDeadDesc, prometheus.GaugeValue, float64(dead))
+	}
 }

@@ -1,8 +1,9 @@
 //go:build integration
 
-// Package itest runs the service against real MariaDB, PostgreSQL and Redis
-// containers. The game database is MariaDB; every test that touches
-// itemwatch's own schema runs once with it in MariaDB and once in PostgreSQL.
+// Package itest runs the service against real MariaDB, PostgreSQL, Redis and
+// Kafka containers. The game database is MariaDB; every test that touches
+// itemwatch's own schema runs once with it in MariaDB and once in PostgreSQL,
+// and every queue test (queue_test.go) once on Redis Streams and once on Kafka.
 // Run with: go test -tags integration ./internal/itest/
 package itest
 
@@ -14,7 +15,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -24,12 +24,12 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/redis/go-redis/v9"
+	"github.com/testcontainers/testcontainers-go/modules/kafka"
 	"github.com/testcontainers/testcontainers-go/modules/mariadb"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
 
 	"github.com/victorcamposr/itemwatch/internal/detect"
-	"github.com/victorcamposr/itemwatch/internal/dispatch"
 	"github.com/victorcamposr/itemwatch/internal/ledger"
 	"github.com/victorcamposr/itemwatch/internal/metrics"
 	"github.com/victorcamposr/itemwatch/internal/probe"
@@ -120,6 +120,22 @@ func runSuite(m *testing.M) int {
 	url, _ := rc.ConnectionString(ctx)
 	opts, _ := redis.ParseURL(url)
 	rdb = redis.NewClient(opts)
+
+	queues = append(queues, redisQueue())
+	if queueWanted("kafka") {
+		kc, err := kafka.Run(ctx, "confluentinc/confluent-local:7.5.0", kafka.WithClusterID("itemwatch"))
+		if err != nil {
+			fail("kafka", err)
+		}
+		defer kc.Terminate(ctx)
+		if kafkaBrokers, err = kc.Brokers(ctx); err != nil {
+			fail("kafka", err)
+		}
+		queues = append(queues, kafkaQueue())
+	}
+	if !queueWanted("redis") {
+		queues = queues[1:]
+	}
 
 	return m.Run()
 }
@@ -330,59 +346,6 @@ func testResolvedIncidentReopens(t *testing.T, sb stateBackend) {
 	}
 }
 
-func TestDispatcherRetriesAndDeduplicates(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	reset(t, nil)
-
-	var calls, failures atomic.Int32
-	failures.Store(2)
-	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		if strings.Contains(readAll(r), "#13 ") {
-			w.WriteHeader(http.StatusNotFound) // revoked webhook: permanent
-			return
-		}
-		if failures.Add(-1) >= 0 {
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer hook.Close()
-
-	d := dispatch.New(rdb, dispatch.Config{
-		Stream: "itemwatch:alerts", DeadLetter: "itemwatch:alerts:dead", Group: "notifiers", Consumer: "test",
-		BaseBackoff: 100 * time.Millisecond, MaxBackoff: time.Second, RetryEvery: 50 * time.Millisecond,
-		Block: 100 * time.Millisecond,
-	}, []dispatch.Notifier{&dispatch.Discord{URL: hook.URL, Min: detect.Info}}, quiet, nil)
-	go d.Run(ctx)
-
-	pub := queue.NewPublisher(rdb, "itemwatch:alerts", 1000)
-	n := queue.Notification{AlertID: 12, Rule: "dupe", Severity: int8(detect.Critical), Title: "x", FirstSeen: time.Now()}
-	if _, err := pub.Publish(ctx, n); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, ctx, "delivery after two failures", func() bool { return calls.Load() == 3 && pendingCount(ctx) == 0 })
-
-	// The same generation published again (crash before marking it) is acked
-	// without a second post.
-	if _, err := pub.Publish(ctx, n); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, ctx, "duplicate acked", func() bool { return pendingCount(ctx) == 0 && rdb.XLen(ctx, "itemwatch:alerts").Val() == 2 })
-	time.Sleep(300 * time.Millisecond)
-	if c := calls.Load(); c != 3 {
-		t.Fatalf("duplicate was posted again: %d calls", c)
-	}
-
-	// A permanent rejection goes to the dead-letter stream.
-	if _, err := pub.Publish(ctx, queue.Notification{AlertID: 13, Rule: "dupe", Severity: 3, Title: "y", FirstSeen: time.Now()}); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, ctx, "dead letter", func() bool { return rdb.XLen(ctx, "itemwatch:alerts:dead").Val() == 1 && pendingCount(ctx) == 0 })
-}
-
 func TestLeaderLock(t *testing.T) { eachState(t, testLeaderLock) }
 
 func testLeaderLock(t *testing.T, sb stateBackend) {
@@ -437,14 +400,6 @@ func testLeaderKeepsTheLock(t *testing.T, sb stateBackend) {
 	if !errors.Is(err, errHeld) || terms.Load() != 1 {
 		t.Fatalf("leader lost the lock it holds: err=%v, terms=%d", err, terms.Load())
 	}
-}
-
-func pendingCount(ctx context.Context) int64 {
-	p, err := rdb.XPending(ctx, "itemwatch:alerts", "notifiers").Result()
-	if err != nil {
-		return -1
-	}
-	return p.Count
 }
 
 func TestProbeAlertLifecycle(t *testing.T) { eachState(t, testProbeAlertLifecycle) }
@@ -529,34 +484,6 @@ func testQuietProbeAlertIsNotPublished(t *testing.T, sb stateBackend) {
 		if err := w.ClearProbe(ctx, inc.Check); err != nil {
 			t.Fatal(err)
 		}
-	}
-}
-
-func TestQueueDepth(t *testing.T) {
-	ctx := context.Background()
-	reset(t, nil)
-	if pending, dead := queue.Depth(ctx, rdb, "itemwatch:alerts", "notifiers", "itemwatch:dead"); pending != 0 || dead != 0 {
-		t.Fatalf("empty: pending %d, dead %d", pending, dead)
-	}
-	publisher := queue.NewPublisher(rdb, "itemwatch:alerts", 1000)
-	for range 3 {
-		if _, err := publisher.Publish(ctx, queue.Notification{AlertID: 1}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := rdb.XGroupCreate(ctx, "itemwatch:alerts", "notifiers", "0").Err(); err != nil {
-		t.Fatal(err)
-	}
-	if err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
-		Group: "notifiers", Consumer: "c", Streams: []string{"itemwatch:alerts", ">"}, Count: 1,
-	}).Err(); err != nil {
-		t.Fatal(err)
-	}
-	if err := rdb.XAdd(ctx, &redis.XAddArgs{Stream: "itemwatch:dead", Values: map[string]any{"a": 1}}).Err(); err != nil {
-		t.Fatal(err)
-	}
-	if pending, dead := queue.Depth(ctx, rdb, "itemwatch:alerts", "notifiers", "itemwatch:dead"); pending != 3 || dead != 1 {
-		t.Fatalf("pending %d, dead %d", pending, dead)
 	}
 }
 

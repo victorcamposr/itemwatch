@@ -68,6 +68,12 @@ type Config struct {
 	DeadLetter string
 	Group      string
 	Consumer   string
+
+	// KafkaBrokers, when set, moves the notification queue from the Redis
+	// Stream to KafkaTopic and its ".dlq" dead-letter topic. Redis stays for
+	// the idempotency keys.
+	KafkaBrokers []string
+	KafkaTopic   string
 }
 
 // DefaultIgnore lists origins that move or return existing value instead of
@@ -140,6 +146,8 @@ func Load() (Config, error) {
 		DeadLetter:     get("DEAD_LETTER_STREAM", "itemwatch:alerts:dead"),
 		Group:          get("CONSUMER_GROUP", "notifiers"),
 		Consumer:       get("CONSUMER_NAME", host),
+		KafkaBrokers:   list(get("KAFKA_BROKERS", "")),
+		KafkaTopic:     get("KAFKA_TOPIC", "itemwatch.alerts"),
 
 		ProbeStatusAddr:    get("PROBE_STATUS_ADDR", ""),
 		ProbeLoginURL:      get("PROBE_LOGIN_URL", ""),
@@ -175,6 +183,9 @@ func Load() (Config, error) {
 	}
 
 	errs = append(errs, c.checkProbes()...)
+	if len(c.KafkaBrokers) > 0 && !validTopic(c.KafkaTopic) {
+		errs = append(errs, errors.New("ITEMWATCH_KAFKA_TOPIC: letters, digits, '.', '_' and '-' only, up to 244 characters"))
+	}
 
 	if c.GameDSN == "" {
 		errs = append(errs, errors.New("ITEMWATCH_GAME_DSN is required"))
@@ -214,6 +225,30 @@ func (c Config) checkProbes() []error {
 		errs = append(errs, errors.New("ITEMWATCH_PROBE_LOGIN_PACKAGE_FILE: needs the http-login check configured"))
 	}
 	return errs
+}
+
+// list splits a comma separated value, dropping empty items.
+func list(v string) []string {
+	var out []string
+	for _, item := range strings.Split(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// validTopic follows Kafka's rule for topic names, leaving room for ".dlq".
+func validTopic(t string) bool {
+	if t == "" || t == "." || t == ".." || len(t) > 244 {
+		return false
+	}
+	for _, r := range t {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // normalizeStateDSN checks a PostgreSQL URL and normalizes a MariaDB DSN.

@@ -1,14 +1,13 @@
-// Package dispatch consumes the alert stream and delivers each notification
-// to the configured channels.
-//
-// Delivery guarantees:
-//   - at-least-once from the stream: a message is acknowledged only after
-//     every channel succeeded or failed for good; until then it stays in the
-//     consumer group's pending list and is claimed again with backoff;
+// Package dispatch consumes the alert queue and delivers each notification
+// to the configured channels. The queue is a Redis Stream (Dispatcher) or a
+// Kafka topic (KafkaDispatcher); both give the same guarantees:
+//   - at-least-once from the queue: a message is acknowledged (Redis) or its
+//     offset committed (Kafka) only after every channel succeeded or failed
+//     for good; until then it is delivered again with backoff;
 //   - effectively-once per channel: an idempotency key in Redis
 //     (alert id + generation + channel) records successful deliveries, so a
 //     redelivered or republished message is not announced twice;
-//   - poison messages go to a dead-letter stream after MaxAttempts.
+//   - poison messages go to a dead-letter stream or topic after MaxAttempts.
 package dispatch
 
 import (
@@ -49,8 +48,8 @@ type Recorder interface {
 
 // Config tunes the dispatcher.
 type Config struct {
-	Stream      string
-	DeadLetter  string
+	Stream      string // Redis stream or Kafka topic
+	DeadLetter  string // dead-letter stream or topic
 	Group       string
 	Consumer    string
 	KeyPrefix   string
@@ -90,8 +89,9 @@ func (c *Config) defaults() {
 	}
 }
 
-// Dispatcher reads the stream as one consumer of a consumer group.
-type Dispatcher struct {
+// deliverer is what both queue backends share: the channels, the idempotency
+// keys and the backoff. Redis holds the keys whichever queue is in use.
+type deliverer struct {
 	rdb       *redis.Client
 	cfg       Config
 	notifiers []Notifier
@@ -99,14 +99,23 @@ type Dispatcher struct {
 	rec       Recorder
 }
 
+func newDeliverer(rdb *redis.Client, cfg Config, notifiers []Notifier, log *slog.Logger, rec Recorder) deliverer {
+	cfg.defaults()
+	return deliverer{rdb: rdb, cfg: cfg, notifiers: notifiers, log: log, rec: rec}
+}
+
+// Dispatcher reads the stream as one consumer of a consumer group.
+type Dispatcher struct {
+	deliverer
+}
+
 // New builds a Dispatcher.
 func New(rdb *redis.Client, cfg Config, notifiers []Notifier, log *slog.Logger, rec Recorder) *Dispatcher {
-	cfg.defaults()
-	return &Dispatcher{rdb: rdb, cfg: cfg, notifiers: notifiers, log: log, rec: rec}
+	return &Dispatcher{newDeliverer(rdb, cfg, notifiers, log, rec)}
 }
 
 // Backoff returns the idle time a message must reach before attempt n+1.
-func (d *Dispatcher) Backoff(deliveries int64) time.Duration {
+func (d *deliverer) Backoff(deliveries int64) time.Duration {
 	b := d.cfg.BaseBackoff
 	for i := int64(1); i < deliveries && b < d.cfg.MaxBackoff; i++ {
 		b *= 2
@@ -228,6 +237,22 @@ func (d *Dispatcher) handle(ctx context.Context, msg redis.XMessage, attempt int
 		d.deadLetter(ctx, msg, err.Error())
 		return
 	}
+	switch d.deliverAll(ctx, n, attempt) {
+	case retryLater:
+		// Stay pending; retryPending claims it again after the backoff.
+	case failedForGood:
+		d.deadLetter(ctx, msg, errRejected)
+	default:
+		d.rdb.XAck(ctx, d.cfg.Stream, d.cfg.Group, msg.ID)
+	}
+}
+
+const errRejected = "a channel rejected the notification"
+
+// deliverAll tries every channel. A channel that can still succeed wins over
+// one that failed for good, so the message is retried before it is
+// dead-lettered; channels that already delivered skip it by their key.
+func (d *deliverer) deliverAll(ctx context.Context, n queue.Notification, attempt int64) outcome {
 	retry, failed := false, false
 	for _, notifier := range d.notifiers {
 		switch d.deliver(ctx, notifier, n, attempt) {
@@ -239,15 +264,14 @@ func (d *Dispatcher) handle(ctx context.Context, msg redis.XMessage, attempt int
 	}
 	switch {
 	case retry:
-		// Stay pending; retryPending claims it again after the backoff.
+		return retryLater
 	case failed:
-		d.deadLetter(ctx, msg, "a channel rejected the notification")
-	default:
-		d.rdb.XAck(ctx, d.cfg.Stream, d.cfg.Group, msg.ID)
+		return failedForGood
 	}
+	return delivered
 }
 
-func (d *Dispatcher) deliver(ctx context.Context, notifier Notifier, n queue.Notification, attempt int64) outcome {
+func (d *deliverer) deliver(ctx context.Context, notifier Notifier, n queue.Notification, attempt int64) outcome {
 	channel := notifier.Name()
 	if n.Severity < notifier.MinSeverity() {
 		d.record(channel, "skipped")
@@ -316,7 +340,7 @@ func (d *Dispatcher) deadLetter(ctx context.Context, msg redis.XMessage, reason 
 	d.log.Error("notification dead-lettered", "id", msg.ID, "reason", reason)
 }
 
-func (d *Dispatcher) record(channel, result string) {
+func (d *deliverer) record(channel, result string) {
 	if d.rec != nil {
 		d.rec.Delivery(channel, result)
 	}

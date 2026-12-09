@@ -97,6 +97,8 @@ at the worst possible moment.
 - **Redis Streams over a database outbox table.** Consumer groups, the pending entries list and `XCLAIM` give retries and
   crash recovery without hand-written bookkeeping, and the stream decouples detection from slow notification channels.
   The price is the dual write described above.
+- **Kafka as an option, not the default.** One topic of alerts does not need Kafka; the Redis Stream already in the
+  stack does the job. Kafka is there for a deployment that already runs it (next section).
 - **Text rendered once.** Alert titles are rendered when the alert is stored (English or Brazilian Portuguese), so the
   API, Discord and the admin panel show the same words.
 
@@ -115,6 +117,30 @@ deployments are unchanged. The ledger and item tables are still read from the ga
   Its DDL is transactional, so all pending migrations apply in one transaction, behind `pg_advisory_xact_lock`:
   replicas that boot together wait for each other instead of racing on the same `CREATE TABLE`.
 - **Driver.** [pgx](https://github.com/jackc/pgx) through `database/sql`, so the store keeps one code path for both.
+
+### Kafka as the notification queue
+
+The queue between the watcher and the dispatchers can be a Kafka topic instead of the Redis Stream. Set
+`ITEMWATCH_KAFKA_BROKERS`; with it unset nothing changes. Redis stays, for the idempotency keys.
+
+- **Same guarantees.** The publisher and the dispatcher sit behind the same interfaces as the Redis ones
+  ([`internal/queue/kafka.go`](internal/queue/kafka.go), [`internal/dispatch/kafka.go`](internal/dispatch/kafka.go)),
+  and the delivery code with its idempotency keys is shared. The record key is the alert id, so every generation of an
+  alert stays on one partition, in order.
+- **Offsets are committed by hand,** one record at a time, only after every channel took it or it went to the
+  dead-letter topic (`<topic>.dlq`, with the reason and the original offset in headers). A crash or a stop before
+  that delivers the record again, and the idempotency key keeps it from being posted twice.
+- **Retries.** Kafka has no pending list to claim from, so a failed record is retried in place with the same backoff
+  and the same eight attempts. That holds back the records behind it on the partition; alerts are few, and when a
+  channel is down every record would fail anyway.
+- **Rebalances.** The eager range balancer revokes every partition on a rebalance; the work in hand stops without a
+  commit and the new owner resumes from the last committed offset.
+- **Depth.** `queue.pending` is the consumer group lag (end offset minus committed offset per partition) and
+  `queue.dead_letter` the record count of the `.dlq` topic, in `/v1/status` and in the metrics.
+- **Client.** [franz-go](https://github.com/twmb/franz-go): pure Go (no cgo, unlike confluent-kafka-go), with consumer
+  groups, manual commits and an admin client for topics and lag in one maintained library.
+- **Topics** are created on boot with the broker's default partitions and replication; if that is not allowed, create
+  them beforehand.
 
 ## Health checks
 
@@ -209,8 +235,8 @@ dependency has two seconds and fails alone: a number it should have provided tur
 | `ledger.lag` | `head - cursor`, `-1` if either is unknown |
 | `ledger.last_read_at` | last successful poll, even if it found no rows; `null` on a replica that never led |
 | `dupe_scan.last_at` | last completed scan on this replica; `null` on a replica that never led |
-| `queue.pending` | notifications the consumer group has not finished, `0` with no channel configured, `-1` if Redis is down |
-| `queue.dead_letter` | entries in the dead-letter stream, `-1` if Redis is down |
+| `queue.pending` | notifications the consumer group has not finished (with Kafka, its lag), `0` with no channel configured, `-1` if the queue is down |
+| `queue.dead_letter` | entries in the dead-letter stream or topic, `-1` if the queue is down |
 | `probes` | checks run by this replica, so usually empty unless `leader` is true |
 | `probes[].alert` | `none`, `stored` (normal path), `direct` (announced, row pending) or `undelivered` (nobody heard: only the log and this field know) |
 
@@ -218,7 +244,8 @@ dependency has two seconds and fails alone: a number it should have provided tur
 
 `itemwatch_ledger_rows_processed_total`, `itemwatch_ledger_lag_rows`, `itemwatch_batch_duration_seconds`,
 `itemwatch_findings_total{rule,severity}`, `itemwatch_dupe_scan_duration_seconds`, `itemwatch_dupes_tracked`,
-`itemwatch_alerts_published_total`, `itemwatch_notifications_total{channel,result}` and `itemwatch_leader`.
+`itemwatch_alerts_published_total`, `itemwatch_notifications_total{channel,result}`, `itemwatch_leader`, and
+`itemwatch_queue_pending_messages` and `itemwatch_queue_dead_letter_messages`, the queue depth read on each scrape.
 
 ## Running it
 
@@ -267,6 +294,8 @@ Everything is set through environment variables; see [`.env.example`](.env.examp
 | `ITEMWATCH_GAME_DSN` | | game database, read only |
 | `ITEMWATCH_STATE_DSN` | | itemwatch's own schema; tables are created on boot. MariaDB DSN, or a `postgres://` URL |
 | `ITEMWATCH_REDIS_URL` | `redis://localhost:6379/0` | |
+| `ITEMWATCH_KAFKA_BROKERS` | | comma separated; moves the notification queue from Redis to Kafka |
+| `ITEMWATCH_KAFKA_TOPIC` | `itemwatch.alerts` | with Kafka; the dead-letter topic is `<topic>.dlq` |
 | `ITEMWATCH_API_TOKEN` | | bearer token for `/v1` |
 | `ITEMWATCH_DISCORD_WEBHOOK_URL` | | optional |
 | `ITEMWATCH_DISCORD_MIN_SEVERITY` | `warning` | |
@@ -293,16 +322,17 @@ schema.
 
 ```sh
 go test ./...                                   # unit tests
-go test -tags integration ./internal/itest/     # real MariaDB, PostgreSQL and Redis through testcontainers (needs Docker)
+go test -tags integration ./internal/itest/     # real MariaDB, PostgreSQL, Redis and Kafka through testcontainers (needs Docker)
 ```
 
-Every integration test that touches the state database runs twice, with it in MariaDB and in PostgreSQL.
-`ITEMWATCH_ITEST_STATE=mariadb` or `=postgres` runs only one of them, as CI does in separate steps.
+Every integration test that touches the state database runs twice, with it in MariaDB and in PostgreSQL, and every
+queue test (`TestQueue*`) twice, on Redis Streams and on Kafka. `ITEMWATCH_ITEST_STATE=mariadb` or `=postgres` and
+`ITEMWATCH_ITEST_QUEUE=redis` or `=kafka` narrow the run, as CI does in separate steps.
 
 The integration suite checks the guarantees above against real services: a restart resumes from the checkpoint without
 new alerts, a resolved duplicate that is still there reopens with a new generation, a delivery that fails twice is
-retried and posted once, a republished message is not posted again, a permanent failure lands in the dead-letter
-stream, a standby replica takes the leader lock when the leader stops, and a health check alert goes through open,
+retried and posted once, a republished message is not posted again, a permanent failure or the eighth failed delivery lands in
+the dead-letter queue, a message a stopped dispatcher could not deliver is delivered by the next one, a standby replica takes the leader lock when the leader stops, and a health check alert goes through open,
 resolved and reopened without being announced twice.
 
 ## Limits

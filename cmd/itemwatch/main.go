@@ -18,6 +18,8 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/redis/go-redis/v9"
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/victorcamposr/itemwatch/internal/api"
@@ -79,6 +81,12 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	rdb := redis.NewClient(redisOpts)
 	defer rdb.Close()
 
+	nq, err := openQueue(ctx, cfg, rdb, log)
+	if err != nil {
+		return err
+	}
+	defer nq.close()
+
 	st := store.New(stateDB, dialect)
 	if err := st.Migrate(ctx); err != nil {
 		return err
@@ -110,7 +118,7 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	w := &watcher.Watcher{
 		Ledger:       reader,
 		Store:        st,
-		Publisher:    queue.NewPublisher(rdb, cfg.Stream, 10000),
+		Publisher:    nq.publisher,
 		Rules:        rules,
 		Lang:         cfg.Lang,
 		BatchSize:    cfg.BatchSize,
@@ -124,6 +132,8 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	if cfg.DupeScan {
 		w.Dupes = detect.NewDupeTracker(cfg.DupeConfirm)
 	}
+
+	m.QueueDepth(nq.depth)
 
 	var leader atomic.Bool
 	probes := probe.New(probe.Config{
@@ -142,7 +152,10 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 				if err := reader.Ping(ctx); err != nil {
 					return fmt.Errorf("game database: %w", err)
 				}
-				return rdb.Ping(ctx).Err()
+				if err := rdb.Ping(ctx).Err(); err != nil {
+					return err
+				}
+				return nq.ping(ctx)
 			},
 			Runtime: &api.Runtime{
 				Version: version, StartedAt: started,
@@ -150,10 +163,8 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 				Watcher: w.State,
 				Cursor:  func(ctx context.Context) (uint64, error) { return st.Cursor(ctx, watcher.CheckpointName) },
 				Head:    reader.MaxID,
-				Queue: func(ctx context.Context) (int64, int64) {
-					return queue.Depth(ctx, rdb, cfg.Stream, cfg.Group, cfg.DeadLetter)
-				},
-				Probes: probes.Snapshot,
+				Queue:   nq.depth,
+				Probes:  probes.Snapshot,
 			},
 		}).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -161,7 +172,7 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
-		log.Info("http listening", "addr", cfg.HTTPAddr, "version", version, "state_db", dialect.String())
+		log.Info("http listening", "addr", cfg.HTTPAddr, "version", version, "state_db", dialect.String(), "queue", nq.name)
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			return err
 		}
@@ -175,9 +186,7 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	})
 	if len(notifiers) > 0 {
 		g.Go(func() error {
-			return dispatch.New(rdb, dispatch.Config{
-				Stream: cfg.Stream, DeadLetter: cfg.DeadLetter, Group: cfg.Group, Consumer: cfg.Consumer,
-			}, notifiers, log, m).Run(ctx)
+			return nq.dispatcher(notifiers, log, m).Run(ctx)
 		})
 	}
 	g.Go(func() error { return probes.Run(ctx) })
@@ -194,6 +203,62 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		}, w.Run)
 	})
 	return g.Wait()
+}
+
+type runner interface{ Run(context.Context) error }
+
+// notificationQueue is the queue between the watcher and the dispatchers: a
+// Redis Stream by default, a Kafka topic when ITEMWATCH_KAFKA_BROKERS is set.
+type notificationQueue struct {
+	name       string
+	publisher  watcher.Publisher
+	depth      func(ctx context.Context) (pending, dead int64)
+	ping       func(ctx context.Context) error // Redis is pinged in any case
+	dispatcher func(notifiers []dispatch.Notifier, log *slog.Logger, rec dispatch.Recorder) runner
+	close      func()
+}
+
+func openQueue(ctx context.Context, cfg config.Config, rdb *redis.Client, log *slog.Logger) (notificationQueue, error) {
+	dcfg := dispatch.Config{Stream: cfg.Stream, DeadLetter: cfg.DeadLetter, Group: cfg.Group, Consumer: cfg.Consumer}
+	if len(cfg.KafkaBrokers) == 0 {
+		return notificationQueue{
+			name:      "redis",
+			publisher: queue.NewPublisher(rdb, cfg.Stream, 10000),
+			depth: func(ctx context.Context) (int64, int64) {
+				return queue.Depth(ctx, rdb, cfg.Stream, cfg.Group, cfg.DeadLetter)
+			},
+			ping: func(context.Context) error { return nil },
+			dispatcher: func(notifiers []dispatch.Notifier, log *slog.Logger, rec dispatch.Recorder) runner {
+				return dispatch.New(rdb, dcfg, notifiers, log, rec)
+			},
+			close: func() {},
+		}, nil
+	}
+
+	cl, err := kgo.NewClient(kgo.SeedBrokers(cfg.KafkaBrokers...))
+	if err != nil {
+		return notificationQueue{}, fmt.Errorf("kafka: %w", err)
+	}
+	adm := kadm.NewClient(cl)
+	dcfg.Stream, dcfg.DeadLetter = cfg.KafkaTopic, queue.DeadLetterTopic(cfg.KafkaTopic)
+	create, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := queue.EnsureTopics(create, adm, dcfg.Stream, dcfg.DeadLetter); err != nil {
+		// Topics may be managed outside, with no right to create them here.
+		log.Warn("kafka topics", "err", err)
+	}
+	return notificationQueue{
+		name:      "kafka",
+		publisher: queue.NewKafkaPublisher(cl, dcfg.Stream),
+		depth: func(ctx context.Context) (int64, int64) {
+			return queue.KafkaDepth(ctx, adm, dcfg.Stream, dcfg.Group, dcfg.DeadLetter)
+		},
+		ping: cl.Ping,
+		dispatcher: func(notifiers []dispatch.Notifier, log *slog.Logger, rec dispatch.Recorder) runner {
+			return dispatch.NewKafka(cfg.KafkaBrokers, rdb, dcfg, notifiers, log, rec)
+		},
+		close: cl.Close,
+	}, nil
 }
 
 // probeChecks builds the checks that are configured.

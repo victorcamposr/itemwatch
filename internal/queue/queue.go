@@ -1,7 +1,8 @@
-// Package queue carries alert notifications over a Redis Stream.
+// Package queue carries alert notifications over a Redis Stream (the default)
+// or a Kafka topic (kafka.go).
 //
-// The alert row in MariaDB is the source of truth; the stream only moves
-// "this alert needs to be announced" to the dispatchers. Publishing happens
+// The alert row in the state database is the source of truth; the queue only
+// moves "this alert needs to be announced" to the dispatchers. Publishing happens
 // after the database commit, so a crash in between leaves the alert marked
 // unpublished and it is published again on the next pass. Consumers are
 // therefore idempotent (see the dispatch package).
@@ -53,15 +54,22 @@ func Encode(n Notification) (map[string]any, error) {
 
 // Decode reads a stream entry.
 func Decode(msg redis.XMessage) (Notification, error) {
-	var n Notification
 	raw, ok := msg.Values[payloadField].(string)
 	if !ok {
-		return n, fmt.Errorf("message %s has no payload", msg.ID)
+		return Notification{}, fmt.Errorf("message %s has no payload", msg.ID)
 	}
-	if err := json.Unmarshal([]byte(raw), &n); err != nil {
+	n, err := DecodePayload([]byte(raw))
+	if err != nil {
 		return n, fmt.Errorf("message %s: %w", msg.ID, err)
 	}
 	return n, nil
+}
+
+// DecodePayload reads the JSON payload, the same in both queues.
+func DecodePayload(raw []byte) (Notification, error) {
+	var n Notification
+	err := json.Unmarshal(raw, &n)
+	return n, err
 }
 
 // Publisher appends notifications to the stream.
