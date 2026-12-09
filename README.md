@@ -129,7 +129,9 @@ The queue between the watcher and the dispatchers can be a Kafka topic instead o
   alert stays on one partition, in order.
 - **Offsets are committed by hand,** one record at a time, only after every channel took it or it went to the
   dead-letter topic (`<topic>.dlq`, with the reason and the original offset in headers). A crash or a stop before
-  that delivers the record again, and the idempotency key keeps it from being posted twice.
+  that delivers the record again, and the idempotency key keeps it from being posted twice. A failed commit is retried
+  with the same backoff while the partition is still assigned: the client has already fetched past the record, so
+  moving on would let the next commit skip it.
 - **Retries.** Kafka has no pending list to claim from, so a failed record is retried in place with the same backoff
   and the same eight attempts. That holds back the records behind it on the partition; alerts are few, and when a
   channel is down every record would fail anyway.
